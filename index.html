@@ -5452,6 +5452,7 @@ function generateWeeklySchedule(weekNumber) {
   
   STATIONS.forEach((station, stationIdx) => {
     schedule[station.num] = [];
+    if(station.streamUrl || !station.networkShows || !station.networkShows.length) return;
     
     // Generate 7 days of programming (168 hours)
     let currentTime = 0; // Seconds from start of week
@@ -5585,7 +5586,7 @@ async function fetchFiles(identifier){
       u: 'https://archive.org/download/' + identifier + '/' + encodeURIComponent(f.name),
       n: f.name.replace(/\.[^.]+$/, '').replace(/[-_.]/g, ' ').trim(),
       dur: parseFloat(f.length) || 180
-    }));
+    })).sort((a, b) => a.n.localeCompare(b.n));
     
     if(result.length) metaCache[identifier] = result;
     return result;
@@ -5611,6 +5612,17 @@ async function playSync(){
     p.volume = currentVolume;
     p.load();
     p.play().catch(e => console.log('Stream play blocked:', e));
+    document.getElementById('now-playing').textContent = '🔴 LIVE STREAM';
+    document.getElementById('name').textContent = ch.name;
+    document.getElementById('num').textContent = ch.num;
+    return;
+  }
+
+  if(ch.streamUrl) {
+    p.src = ch.streamUrl;
+    p.volume = currentVolume;
+    p.load();
+    p.play().catch(e => console.log('Stream blocked:', e));
     document.getElementById('now-playing').textContent = '🔴 LIVE STREAM';
     document.getElementById('name').textContent = ch.name;
     document.getElementById('num').textContent = ch.num;
@@ -5877,6 +5889,10 @@ p.addEventListener('loadedmetadata', () => {
 let loadTimeout = null;
 
 p.addEventListener('error', function handleTrackError() {
+  if(STATIONS[cur] && STATIONS[cur].streamUrl) {
+    document.getElementById('now-playing').textContent = '📴 DJ Gotti is currently offline';
+    return;
+  }
   console.error('❌ Track failed to load:', p.src);
   console.error('   Error:', p.error);
   
@@ -7129,6 +7145,10 @@ function stopProgressTracking() {
 
 // Enhanced track ended handler
 p.addEventListener('ended', () => {
+  if(STATIONS[cur] && STATIONS[cur].streamUrl) {
+    document.getElementById('now-playing').textContent = '📴 DJ Gotti is currently offline';
+    return;
+  }
   // Live stream stations don't advance tracks on end
   if(STATIONS[cur] && STATIONS[cur].streamUrl) {
     console.log('📡 Stream ended - attempting reconnect...');
