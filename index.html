@@ -4920,7 +4920,7 @@ input[type="range"]::-moz-range-thumb{
       <div class="station-num" id="num">950</div>
       <div class="station-name" id="name">🔥 Classic Rap Radio</div>
       <div class="now-playing" id="now-playing">Radio is OFF - Press POWER to start</div>
-      <audio id="player" controls></audio>
+      <audio id="player" controls playsinline webkit-playsinline preload="auto"></audio>
     </div>
   </div>
 
@@ -5260,6 +5260,22 @@ const STATIONS = [
   {num:969, name:"🎧 DJ Gotti On The Mix", cat:"Live", streamUrl:"http://gostream.store:8544/", avgDur:0}
 ];
 
+// ── DIAL RANGE: derived from STATIONS so it never falls out of sync ──
+(function syncDial(){
+  const dial = document.getElementById('dial');
+  if(!dial) return;
+  dial.max = Math.max(0, STATIONS.length - 1);
+  const mk = document.querySelector('.dial-markers');
+  if(mk){
+    const n = STATIONS.length, pts = 5, out = [];
+    for(let i=0;i<pts;i++){
+      const idx = Math.round(i*(n-1)/(pts-1));
+      out.push('<span>'+(STATIONS[idx] ? STATIONS[idx].num : idx+1)+'</span>');
+    }
+    mk.innerHTML = out.join('');
+  }
+})();
+
 // Reggaeton Dynamic Loader - Loads from your two specified collections
 let reggaetonShows = [];
 let reggaetonLoaded = false;
@@ -5391,9 +5407,8 @@ Promise.all([datpiffPromise, reggaetonPromise]).then(() => {
   console.log('All dynamic content loaded, generating schedule...');
   
   function regenerateSchedule() {
-    const currentWeek = getWeekNumber(new Date());
-    const currentYear = new Date().getFullYear();
-    weeklySchedule = generateWeeklySchedule(currentWeek + (currentYear * 100));
+    currentWeekSeed = isoWeekSeed(new Date());   // UTC week AND UTC week-year
+    weeklySchedule = generateWeeklySchedule(currentWeekSeed);
     console.log('✓ Weekly schedule generated with ALL stations including DatPiff, Reggaeton, and The Plug Radio!');
     console.log('✓ Station 968 (The Plug Radio) schedule:', weeklySchedule[968] ? `${weeklySchedule[968].length} shows` : 'NOT FOUND');
   }
@@ -5401,11 +5416,9 @@ Promise.all([datpiffPromise, reggaetonPromise]).then(() => {
   // Generate initial schedule
   regenerateSchedule();
   
-  // Regenerate schedule every 7 days (604800000 milliseconds)
-  setInterval(() => {
-    console.log('🔄 7 days passed - regenerating schedule...');
-    regenerateSchedule();
-  }, 604800000); // 7 days in milliseconds
+  // Align regeneration to the ISO week boundary (Mon 00:00 UTC), re-armed daily.
+  window.__regenSchedule = regenerateSchedule;
+  scheduleWeekRollover();
 });
 
 
@@ -5414,6 +5427,12 @@ let on = false; // Start in OFF state
 let currentShowIndex = 0;
 let currentTrackIndex = 0;
 let currentScheduleIndex = 0; // NEW: Track position in weekly schedule
+
+// Every tune/resync bumps this. An async playback path that started before the
+// bump is stale and must not touch the player: spinning the dial fired several
+// overlapping playSync calls and whichever fetch finished LAST won, so a slow
+// station could land after you had already tuned past it.
+let tuneGen = 0;
 let currentFiles = [];
 // Store position when powering off to resume exactly where we left off
 let pausedPosition = {
@@ -5446,6 +5465,46 @@ function seededRandom(seed) {
 }
 
 // Generate weekly schedule for all stations - TRACK-BASED (not album-based)
+// ISO week AND the year must both come from UTC. A UTC week with a LOCAL
+// getFullYear() meant that at the New Year rollover New York computed 2026
+// while Tokyo computed 2027 for the SAME instant — different seeds, different
+// schedules. ISO week 53 can also fall in January, so use the ISO week-year.
+function isoWeekSeed(d){
+  const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const day = t.getUTCDay() || 7;
+  t.setUTCDate(t.getUTCDate() + 4 - day);
+  const weekYear = t.getUTCFullYear();
+  const yStart = new Date(Date.UTC(weekYear, 0, 1));
+  const week = Math.ceil((((t - yStart) / 86400000) + 1) / 7);
+  return week + (weekYear * 100);
+}
+
+// Regenerate ON the ISO week boundary, not 7 days after page load. Someone who
+// opened mid-week kept a stale seed until their own 7-day anniversary — up to
+// ~7 days playing last week's schedule while everyone else moved on.
+var currentWeekSeed = null;
+let weekBoundaryTimer = null;
+function scheduleWeekRollover(){
+  if(weekBoundaryTimer) clearTimeout(weekBoundaryTimer);
+  const now = new Date();
+  const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const day = next.getUTCDay() || 7;
+  next.setUTCDate(next.getUTCDate() + (8 - day));   // next Monday 00:00 UTC
+  let ms = next - now;
+  if(ms < 1000) ms = 1000;
+  if(ms > 86400000) ms = 86400000;   // re-arm daily; long timers get throttled
+  weekBoundaryTimer = setTimeout(() => {
+    const fresh = isoWeekSeed(new Date());
+    if(fresh !== currentWeekSeed){
+      console.log('🗓️ ISO week rolled over — regenerating', currentWeekSeed, '→', fresh);
+      currentWeekSeed = fresh;
+      if(typeof window.__regenSchedule === 'function') window.__regenSchedule();
+      else try { weeklySchedule = generateWeeklySchedule(fresh); } catch(e){}
+    }
+    scheduleWeekRollover();
+  }, ms);
+}
+
 function generateWeeklySchedule(weekSeed) {
   const schedule = {};
 
@@ -5513,8 +5572,51 @@ function getCurrentBroadcast(schedule, stationNum) {
            elapsedTime: 0, scheduleIndex: 0 };
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// TRUE BROADCAST SYNC
+// Position inside a slot derived ONLY from the shared UTC clock and the show's
+// real per-track durations. No client state, so every listener computing this
+// at the same instant lands on the same track at the same second.
+// Also fixes slots playing ONE track on loop for 40 minutes: a slot is a whole
+// show, and this walks it in order.
+// ─────────────────────────────────────────────────────────────────────────
+function livePositionInSlot(files, elapsedInSlot){
+  if(!files || !files.length) return null;
+  const dur = f => (f && f.dur > 0 ? f.dur : 180);
+  const total = files.reduce((s,f) => s + dur(f), 0);
+  if(!(total > 0)) return { index:0, offset:0 };
+  let t = elapsedInSlot % total;
+  if(t < 0) t += total;
+  for(let i = 0; i < files.length; i++){
+    const d = dur(files[i]);
+    if(t < d) return { index:i, offset:t };
+    t -= d;
+  }
+  return { index: files.length - 1, offset: 0 };
+}
+
 
 // EXACT TV SYNC LOGIC
+// Archive.org reports length two ways: decimal seconds ("245.34") AND clock
+// time ("3:45"). parseFloat("3:45") === 3, so a 3m45s track looked 3 seconds
+// long, the album looked ~14s, and the clock walk wrapped constantly — the
+// same songs repeating over and over.
+function parseArchiveLength(v){
+  if(v === null || v === undefined) return 180;
+  if(typeof v === 'number' && isFinite(v) && v > 0) return v;
+  const s = String(v).trim();
+  if(!s) return 180;
+  if(s.indexOf(':') !== -1){
+    const parts = s.split(':').map(Number);
+    if(parts.some(n => !isFinite(n))) return 180;
+    let secs = 0;
+    for(const n of parts) secs = secs * 60 + n;
+    return secs > 0 ? secs : 180;
+  }
+  const f = parseFloat(s);
+  return (isFinite(f) && f > 0) ? f : 180;
+}
+
 async function fetchFiles(identifier){
   // Block specific unwanted shows completely
   const blockedShows = ['RonaldBigMacdonaldKazeLoon', 'RonaldBigMcdonaldKaze'];
@@ -5562,7 +5664,30 @@ async function fetchFiles(identifier){
       if(!isNaN(size) && size > 500000000) return false;
       
       return true;
-    }).sort((a,b) => {
+    });
+
+    // ── BANDWIDTH: prefer archive.org's compressed derivative ─────────────
+    // Items list every derivative of the same track: song.wav AND song.mp3.
+    // A 4-minute track is ~4MB as mp3 but ~42MB as WAV, so streaming the
+    // lossless copy burned ~10x the data and stalled constantly on mobile.
+    // Keep the smallest compressed version per track; fall back to lossless
+    // only when archive.org never generated a compressed one.
+    const RANK = { '.mp3':1, '.m4a':2, '.aac':3, '.ogg':4, '.oga':5, '.webm':6, '.mkv':7, '.flac':8, '.wav':9 };
+    const extOf = n => { const m = String(n).toLowerCase().match(/\.[a-z0-9]+$/); return m ? m[0] : ''; };
+    const baseOf = n => String(n).replace(/\.[^.]+$/, '').replace(/_(64|128|256)kb$/i, '').toLowerCase();
+    const best = new Map();
+    for(const f of files){
+      const k = baseOf(f.name);
+      const cur = best.get(k);
+      if(!cur || (RANK[extOf(f.name)] || 99) < (RANK[extOf(cur.name)] || 99)) best.set(k, f);
+    }
+    const trimmed = Array.from(best.values());
+    const saved = files.length - trimmed.length;
+    if(saved > 0) console.log(`📉 ${identifier}: dropped ${saved} duplicate/lossless file(s)`);
+    files.length = 0;
+    files.push(...trimmed);
+
+    files.sort((a,b) => {
       const aScore = (a.name.endsWith('.mp4') || a.name.endsWith('.mp3')) ? 2 : (a.name.endsWith('.ia.mp4')) ? 1 : 0;
       const bScore = (b.name.endsWith('.mp4') || b.name.endsWith('.mp3')) ? 2 : (b.name.endsWith('.ia.mp4')) ? 1 : 0;
       return bScore - aScore || a.name.localeCompare(b.name);
@@ -5571,7 +5696,7 @@ async function fetchFiles(identifier){
     const result = files.map(f => ({
       u: 'https://archive.org/download/' + identifier + '/' + encodeURIComponent(f.name),
       n: f.name.replace(/\.[^.]+$/, '').replace(/[-_.]/g, ' ').trim(),
-      dur: parseFloat(f.length) || 180
+      dur: parseArchiveLength(f.length)
     }));
     
     if(result.length) metaCache[identifier] = result;
@@ -5584,6 +5709,9 @@ async function fetchFiles(identifier){
 
 async function playSync(){
   if(!on) return;
+
+  const myGen = ++tuneGen;        // claim this playback attempt
+  const stale = () => myGen !== tuneGen || !on;
   
   const ch = STATIONS[cur];
   const showList = ch.networkShows || [];
@@ -5643,6 +5771,7 @@ async function playSync(){
   
   // Fetch tracks - with fallback system
   let files = await fetchFiles(currentShow);
+  if(stale()) { console.log('⏭️ tuned away during fetch — discarding stale result'); return; }
   let retryCount = 0;
   const maxRetries = 5; // Try up to 5 different shows
   
@@ -5657,6 +5786,7 @@ async function playSync(){
     currentShow = showList[nextIndex];
     
     files = await fetchFiles(currentShow);
+    if(stale()) return;
   }
   
   // If still no tracks after all retries, show error
@@ -5669,26 +5799,27 @@ async function playSync(){
   console.log(`✓ Found ${files.length} tracks in show: ${currentShow}`);
   currentFiles = files;
   
-  // In LIVE mode, play the SCHEDULED TRACK
+  // In LIVE mode, position by the SHARED CLOCK, not by client state.
   if(isLiveMode) {
-    console.log('🔴 LIVE MODE ACTIVE - scheduledTrackIndex:', scheduledTrackIndex, 'elapsedTime:', elapsedTime, 'seconds');
-    
-    // Use the scheduled track index, but make sure it's within bounds
-    let targetTrackIndex = scheduledTrackIndex % files.length;
-    let offsetIntoTrack = elapsedTime; // How far into this specific track
-    
-    currentTrackIndex = targetTrackIndex;
+    // Re-read the clock now: fetching above may have taken seconds, and a
+    // stale offset would put this listener behind everyone else.
+    let elapsedInSlot = elapsedTime;
+    const fresh = weeklySchedule ? getCurrentBroadcast(weeklySchedule, ch.num) : null;
+    if(fresh && fresh.show === currentShow) elapsedInSlot = fresh.elapsedTime;
+
+    const pos = livePositionInSlot(files, elapsedInSlot) || { index:0, offset:0 };
+    currentTrackIndex = pos.index;
     const track = files[currentTrackIndex];
-    
-    console.log(`🎵 Loading: Track ${targetTrackIndex} - "${track.n}"`);
-    console.log(`   Will seek to: ${Math.floor(offsetIntoTrack)} seconds`);
-    
+
+    console.log(`🔴 LIVE — slot offset ${Math.floor(elapsedInSlot)}s → track ${pos.index}/${files.length} @ ${Math.floor(pos.offset)}s`);
+    console.log(`🎵 Loading: "${track.n}"`);
+
     // Set source and volume
     p.src = track.u;
     p.volume = currentVolume;
-    
+
     // Store the offset we need to seek to (even if 0)
-    p.dataset.pendingSeek = offsetIntoTrack;
+    p.dataset.pendingSeek = pos.offset;
     
     // Load and play - the canplay event will handle seeking
     p.load();
@@ -5839,12 +5970,49 @@ async function resumeFromPausedPosition() {
 }
 
 // Volume control with persistence
+// ─────────────────────────────────────────────────────────────────────────
+// SAFE STORAGE — touching localStorage THROWS (not returns null) when storage
+// is blocked: SL's CEF with storage off, cookies disabled, file://, partitioned
+// iframes. This was the first call, at top level, so a throw here killed every
+// function and listener defined below it — dead radio, no visible error.
+// Falls back to an in-memory map: settings stop persisting, radio keeps working.
+// NOTE: values are untouched — the default theme is still 'bigwun'.
+// ─────────────────────────────────────────────────────────────────────────
+const Store = (function(){
+  const mem = {};
+  let ok = false;
+  try {
+    const k = '__t' + Date.now();
+    window.localStorage.setItem(k, '1');
+    window.localStorage.removeItem(k);
+    ok = true;
+  } catch(e) {
+    console.warn('localStorage unavailable (' + (e && e.name) + ') — in-memory fallback; settings will not persist.');
+  }
+  return {
+    available: ok,
+    getItem(k){
+      if(ok){ try { return window.localStorage.getItem(k); } catch(e){ return mem[k] === undefined ? null : mem[k]; } }
+      return mem[k] === undefined ? null : mem[k];
+    },
+    setItem(k, v){
+      mem[k] = String(v);
+      if(ok){ try { window.localStorage.setItem(k, v); } catch(e){} }
+    },
+    removeItem(k){
+      delete mem[k];
+      if(ok){ try { window.localStorage.removeItem(k); } catch(e){} }
+    }
+  };
+})();
+
 let currentVolume = 0.75; // Default 75%
 
 // Set initial volume from localStorage or default
-const savedVolume = localStorage.getItem('radioVolume');
+const savedVolume = Store.getItem('radioVolume');
 if(savedVolume){
-  currentVolume = parseFloat(savedVolume);
+  const v = parseFloat(savedVolume);
+  if(isFinite(v) && v >= 0 && v <= 1) currentVolume = v;   // reject NaN / out-of-range
 }
 document.getElementById('vol').value = currentVolume * 100;
 p.volume = currentVolume;
@@ -5852,7 +6020,7 @@ p.volume = currentVolume;
 document.getElementById('vol').oninput = function(){
   currentVolume = this.value / 100;
   p.volume = currentVolume;
-  localStorage.setItem('radioVolume', currentVolume);
+  Store.setItem('radioVolume', currentVolume);
 };
 
 // Apply volume normalization whenever a new track loads
@@ -5862,6 +6030,122 @@ p.addEventListener('loadedmetadata', () => {
 
 // Handle track load errors - skip to next track if current fails
 let loadTimeout = null;
+
+// ─────────────────────────────────────────────────────────────────────────
+// NETWORK RECOVERY — mobile drops in and out constantly.
+// Failure paths used to call autoAdvanceTrack(), which starts with a
+// fetchFiles() network call: offline that also fails, so the chain dead-ended
+// and the radio stayed silent until manually re-tuned. Back off, wait for the
+// network, then re-sync from the shared clock so we rejoin where everyone is.
+// ─────────────────────────────────────────────────────────────────────────
+let netRetry = 0, netRetryTimer = null, resyncing = false, stallTimer = null;
+
+function cancelNetRetry(){ if(netRetryTimer){ clearTimeout(netRetryTimer); netRetryTimer = null; } }
+
+async function resyncBroadcast(reason){
+  if(!on || resyncing) return;
+  if(STATIONS[cur] && STATIONS[cur].streamUrl) return;   // live streams retry separately
+  resyncing = true;
+  cancelNetRetry();
+  try {
+    console.log('🔁 Re-syncing to broadcast clock —', reason);
+    await playSync();
+    netRetry = 0;
+  } catch(e){ console.error('resync failed:', e); scheduleNetRetry('resync threw'); }
+  finally { resyncing = false; }
+}
+
+function scheduleNetRetry(reason){
+  if(!on) return;
+  if(STATIONS[cur] && STATIONS[cur].streamUrl) return;
+  cancelNetRetry();
+  netRetry++;
+  const np = document.getElementById('now-playing');
+  if(navigator.onLine === false){
+    if(np) np.textContent = '📴 Offline — will resume when connection returns';
+    return;   // the 'online' listener takes over
+  }
+  const wait = Math.min(30000, 1500 * Math.pow(1.7, netRetry - 1));   // 1.5s → 30s cap
+  if(np) np.textContent = `📡 Reconnecting… (${netRetry})`;
+  console.log(`⏳ Reconnect ${netRetry} in ${Math.round(wait/1000)}s — ${reason}`);
+  netRetryTimer = setTimeout(() => resyncBroadcast('retry ' + netRetry), wait);
+}
+
+window.addEventListener('online', () => {
+  console.log('🌐 Network restored');
+  netRetry = 0;
+  if(on) resyncBroadcast('network restored');
+});
+window.addEventListener('offline', () => {
+  const np = document.getElementById('now-playing');
+  if(on && np) np.textContent = '📴 Offline — will resume when connection returns';
+});
+
+// Connection dropped mid-track: the element stalls instead of erroring.
+function armStallWatch(tag){
+  if(stallTimer) clearTimeout(stallTimer);
+  if(!on || (STATIONS[cur] && STATIONS[cur].streamUrl)) return;
+  stallTimer = setTimeout(() => {
+    // Backgrounded audio legitimately buffers and throttles. Tearing it down
+    // here is the "switching tabs kills the radio" behaviour — leave hidden
+    // tabs alone; the visibility handler measures drift when you return.
+    if(document.hidden){ armStallWatch(tag); return; }
+    if(on && p.paused === false && p.readyState < 3){
+      console.warn('⏱️ Stalled 15s (' + tag + ') — treating as a drop');
+      scheduleNetRetry('stalled');
+    }
+  }, 15000);
+}
+p.addEventListener('stalled', () => armStallWatch('stalled'));
+p.addEventListener('waiting', () => armStallWatch('waiting'));
+p.addEventListener('playing', () => { if(stallTimer){ clearTimeout(stallTimer); stallTimer = null; } netRetry = 0; cancelNetRetry(); });
+
+// ─────────────────────────────────────────────────────────────────────────
+// TAB SWITCH: measure drift, don't assume it. A full resync is a teardown
+// (fetch, load, play) — an audible gap plus a network round trip. Desktop
+// background tabs keep playing, so a blind resync repaired nothing and
+// restarted the track every time you flipped away and back.
+// ─────────────────────────────────────────────────────────────────────────
+const DRIFT_NUDGE = 2, DRIFT_REBUILD = 12;
+let lastVisResync = 0;
+
+function measureDrift(){
+  if(!isLiveMode || !weeklySchedule) return null;
+  const ch = STATIONS[cur];
+  if(!ch || ch.streamUrl) return null;
+  if(!currentFiles || !currentFiles.length) return null;
+  const b = getCurrentBroadcast(weeklySchedule, ch.num);
+  if(!b) return null;
+  const pos = livePositionInSlot(currentFiles, b.elapsedTime);
+  if(!pos) return null;
+  if(pos.index !== currentTrackIndex) return { wrongTrack:true, pos:pos, drift:Infinity };
+  const actual = isFinite(p.currentTime) ? p.currentTime : 0;
+  return { wrongTrack:false, pos:pos, drift: Math.abs(pos.offset - actual) };
+}
+
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState !== 'visible') return;
+  if(!on || navigator.onLine === false) return;
+  const now = Date.now();
+  if(now - lastVisResync < 3000) return;   // rapid flipping must not stack reloads
+  lastVisResync = now;
+  const d = measureDrift();
+  if(!d){
+    if(p.paused || p.readyState < 2) resyncBroadcast('tab visible, player stopped');
+    return;
+  }
+  if(d.wrongTrack || d.drift > DRIFT_REBUILD){
+    console.log('🔁 tab visible — drifted, rebuilding');
+    resyncBroadcast('tab visible, real drift');
+  } else if(d.drift > DRIFT_NUDGE){
+    console.log('↔️ tab visible — nudging', Math.round(d.drift) + 's (seek, no reload)');
+    try { p.currentTime = d.pos.offset; } catch(e){}
+    if(p.paused) p.play().catch(()=>{});
+  } else {
+    console.log('👌 tab visible — in sync, leaving playback alone');
+    if(p.paused) p.play().catch(()=>{});
+  }
+});
 
 p.addEventListener('error', function handleTrackError() {
   console.error('❌ Track failed to load:', p.src);
@@ -5874,7 +6158,16 @@ p.addEventListener('error', function handleTrackError() {
   }
   
   if(!on) return;
-  
+
+  // Distinguish "this one file is bad" from "the network is gone".
+  // MEDIA_ERR_NETWORK(2) or offline means skipping is pointless — the next
+  // fetch would fail too, and the chain dead-ends in silence.
+  const code = p.error && p.error.code;
+  if(navigator.onLine === false || code === 2){
+    scheduleNetRetry('media error code ' + code);
+    return;
+  }
+
   // If we have more tracks, try the next one
   if(currentFiles && currentFiles.length > 1) {
     console.log('⏭️ Skipping to next track...');
@@ -5887,7 +6180,7 @@ p.addEventListener('error', function handleTrackError() {
     }
   } else {
     console.error('❌ No more tracks available');
-    document.getElementById('now-playing').textContent = '⚠️ Track failed to load';
+    scheduleNetRetry('no tracks available');
   }
 });
 
@@ -5936,10 +6229,13 @@ p.addEventListener('canplay', () => {
     
     console.log('   Attempting seek to:', seekTime, 'duration:', p.duration);
     
-    if(!isNaN(seekTime) && seekTime > 0 && p.duration && seekTime < p.duration) {
+    // Never land in the last few seconds: the track would end immediately and
+    // we would churn through files instead of playing them.
+    const safeEnd = (p.duration || 0) - 3;
+    if(!isNaN(seekTime) && seekTime > 0 && p.duration && seekTime < safeEnd) {
       p.currentTime = seekTime;
       console.log('   ✅ LIVE: Seeked to', Math.floor(seekTime), 'seconds (duration:', Math.floor(p.duration), 's)');
-    } else if(!isNaN(seekTime) && seekTime >= p.duration) {
+    } else if(!isNaN(seekTime) && p.duration && seekTime >= safeEnd) {
       console.log('   ⚠️ LIVE: Seek time', Math.floor(seekTime), 'exceeds duration', Math.floor(p.duration), '- starting from beginning');
       p.currentTime = 0;
     }
@@ -5982,34 +6278,57 @@ async function autoAdvanceTrack(){
     const broadcast = getCurrentBroadcast(weeklySchedule, ch.num);
     if(!broadcast) { await playSync(); return; }
 
-    let targetSlotIndex = broadcast.scheduleIndex;
-    if(targetSlotIndex === currentScheduleIndex) {
-      targetSlotIndex = (currentScheduleIndex + 1) % slots.length;
-      console.log('Same slot — forcing advance to slot', targetSlotIndex);
-    }
+    // Trust the clock for which slot is on air. Staying in the same slot is
+    // CORRECT — a slot is a whole show, and the duration walk below picks the
+    // next track within it. Forcing an advance skipped the rest of the show
+    // and pushed this listener ahead of everyone else.
+    const targetSlotIndex = broadcast.scheduleIndex;
 
     currentScheduleIndex = targetSlotIndex;
     let slot = slots[currentScheduleIndex];
 
+    const myGen = ++tuneGen;
+    const stale = () => myGen !== tuneGen || !on;
+
     let files = await fetchFiles(slot.show);
+    if(stale()) return;
     let tries = 0;
     while(files.length === 0 && tries < 5) {
       tries++;
       currentScheduleIndex = (currentScheduleIndex + 1) % slots.length;
       slot = slots[currentScheduleIndex];
       files = await fetchFiles(slot.show);
+      if(stale()) return;
     }
     if(files.length === 0) return;
 
     currentFiles = files;
-    currentTrackIndex = slot.trackIndex % files.length;
+    // Re-derive from the SHARED CLOCK — never increment from local state.
+    // Incrementing was the drift bug: two listeners who joined at different
+    // times hit track ends at different wall-clock moments and separated
+    // permanently — "two radios, same station, different song".
+    const nowB = getCurrentBroadcast(weeklySchedule, ch.num);
+    let elapsedInSlot = (nowB && nowB.show === slot.show) ? nowB.elapsedTime : 0;
+    const pos = livePositionInSlot(files, elapsedInSlot) || { index:0, offset:0 };
+
+    // The clock must never hand back the track that just finished: duration
+    // metadata can disagree with the real audio, and seeking into the tail of
+    // the same file ends instantly and loops forever.
+    if(pos.index === currentTrackIndex && files.length > 1){
+      pos.index = (currentTrackIndex + 1) % files.length;
+      pos.offset = 0;
+    }
+
+    currentTrackIndex = pos.index;
     const track = files[currentTrackIndex];
 
-    console.log('▶️ Slot', currentScheduleIndex, '—', slot.show, 'track', currentTrackIndex);
+    console.log('▶️ Slot', currentScheduleIndex, '—', slot.show,
+                'track', currentTrackIndex + '/' + files.length,
+                '@', Math.floor(pos.offset) + 's (clock-derived)');
 
     p.src = track.u;
     p.volume = currentVolume;
-    p.dataset.pendingSeek = null;
+    p.dataset.pendingSeek = pos.offset > 1 ? pos.offset : null;
     p.load();
     p.play().catch(e => console.error('Play failed:', e));
     setTimeout(() => onTrackChange(), 100);
@@ -6050,7 +6369,7 @@ function toggleThemeMenu(){
 function changeTheme(theme){
   const root = document.documentElement;
   root.className = theme;
-  localStorage.setItem('radioTheme', theme);
+  Store.setItem('radioTheme', theme);
   // Close menu after selection
   const menu = document.getElementById('theme-menu');
   menu.classList.remove('open');
@@ -6059,7 +6378,7 @@ function changeTheme(theme){
 // Load saved theme — default to bigwun
 // Always load bigwun as default theme
 document.documentElement.className = 'bigwun';
-localStorage.setItem('radioTheme', 'bigwun');
+Store.setItem('radioTheme', 'bigwun');
 
 // Initialize in OFF state
 document.getElementById('pwr').textContent = 'OFF';
@@ -6068,35 +6387,55 @@ document.getElementById('now-playing').textContent = 'Radio is OFF - Press POWER
 
 // Fake Visualizer Animation
 const visBars = document.querySelectorAll('.vis-bar');
-let visualizerInterval = null;
+
+// Was a 100ms setInterval writing bar.style.height on flex children, which
+// forces a full layout reflow ten times a second and kept running while the
+// tab was hidden. transform:scaleY is GPU-composited (no layout), and rAF lets
+// the browser skip frames instead of fighting the paint cycle.
+let visRAF = null, visLast = 0, visLevels = null;
+
+(function primeBars(){
+  visLevels = new Float32Array(visBars.length);
+  visBars.forEach((bar, i) => {
+    bar.style.height = '100%';
+    bar.style.transformOrigin = 'bottom';
+    bar.style.willChange = 'transform';
+    bar.style.transform = 'scaleY(0.1)';
+    visLevels[i] = 0.1;
+  });
+})();
 
 function startVisualizer() {
-  if(visualizerInterval) return; // Already running
-  
-  visualizerInterval = setInterval(() => {
-    if(!on) {
-      stopVisualizer();
-      return;
+  if(visRAF) return; // Already running
+  const step = (ts) => {
+    if(!on || document.hidden){ stopVisualizer(); return; }
+    if(ts - visLast > 90){
+      visLast = ts;
+      for(let i = 0; i < visLevels.length; i++) visLevels[i] = Math.random() * 0.8 + 0.1;
     }
-    
-    visBars.forEach(bar => {
-      // Random height between 10% and 90%
-      const height = Math.random() * 80 + 10;
-      bar.style.height = height + '%';
-    });
-  }, 100);
+    for(let i = 0; i < visBars.length; i++){
+      visBars[i].style.transform = 'scaleY(' + visLevels[i].toFixed(3) + ')';
+    }
+    visRAF = requestAnimationFrame(step);
+  };
+  visRAF = requestAnimationFrame(step);
 }
 
 function stopVisualizer() {
-  if(visualizerInterval) {
-    clearInterval(visualizerInterval);
-    visualizerInterval = null;
+  if(visRAF){
+    cancelAnimationFrame(visRAF);
+    visRAF = null;
   }
-  // Reset all bars to minimum
-  visBars.forEach(bar => {
-    bar.style.height = '10%';
-  });
+  for(let i = 0; i < visBars.length; i++){
+    visBars[i].style.transform = 'scaleY(0.1)';
+  }
 }
+
+// Don't burn frames animating a visualizer nobody can see.
+document.addEventListener('visibilitychange', () => {
+  if(document.hidden) stopVisualizer();
+  else if(on) startVisualizer();
+});
 
 // Initialize weekly schedule
 const currentWeek = getWeekNumber(new Date());
@@ -6113,7 +6452,7 @@ console.log('Initializing Week', currentWeek, 'of', currentYear);
 let favorites = [];
 
 function loadFavorites() {
-  const saved = localStorage.getItem('radioFavorites');
+  const saved = Store.getItem('radioFavorites');
   if (saved) {
     try {
       favorites = JSON.parse(saved);
@@ -6125,7 +6464,7 @@ function loadFavorites() {
 }
 
 function saveFavorites() {
-  localStorage.setItem('radioFavorites', JSON.stringify(favorites));
+  Store.setItem('radioFavorites', JSON.stringify(favorites));
 }
 
 function getCurrentTrackInfo() {
@@ -6400,7 +6739,7 @@ let playHistory = [];
 const MAX_HISTORY = 50;
 
 function loadHistory() {
-  const saved = localStorage.getItem('radioHistory');
+  const saved = Store.getItem('radioHistory');
   if (saved) {
     try {
       playHistory = JSON.parse(saved);
@@ -6412,7 +6751,7 @@ function loadHistory() {
 }
 
 function saveHistory() {
-  localStorage.setItem('radioHistory', JSON.stringify(playHistory));
+  Store.setItem('radioHistory', JSON.stringify(playHistory));
 }
 
 function addToHistory() {
@@ -6449,7 +6788,7 @@ function formatTimestamp(timestamp) {
 let playlists = {};
 
 function loadPlaylists() {
-  const saved = localStorage.getItem('radioPlaylists');
+  const saved = Store.getItem('radioPlaylists');
   if (saved) {
     try {
       playlists = JSON.parse(saved);
@@ -6461,7 +6800,7 @@ function loadPlaylists() {
 }
 
 function savePlaylists() {
-  localStorage.setItem('radioPlaylists', JSON.stringify(playlists));
+  Store.setItem('radioPlaylists', JSON.stringify(playlists));
 }
 
 function createPlaylist() {
@@ -6817,9 +7156,46 @@ function viewPlaylistTracks(playlistName) {
 }
 
 // TRACK CHANGE CALLBACK
+// ─────────────────────────────────────────────────────────────────────────
+// MEDIA SESSION — what keeps audio alive with the screen off. A bare <audio>
+// element is, to the OS, just a page making noise: lock the phone and it gets
+// suspended. This declares "this is a media player", so mobile browsers keep
+// it running in the background and show lock-screen controls.
+// ─────────────────────────────────────────────────────────────────────────
+function updateMediaSession(){
+  if(!('mediaSession' in navigator)) return;
+  try {
+    const st = STATIONS[cur] || {};
+    const track = (currentFiles && currentFiles[currentTrackIndex]) || {};
+    const clean = s => String(s || '').replace(/[_-]+/g, ' ').trim();
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: clean(track.n) || 'Live Broadcast',
+      artist: clean(st.name).replace(/^[^\w]+/, '') || 'Big Wun Radio',
+      album: 'Station ' + (st.num || '') + ' · Sinister Division'
+    });
+    navigator.mediaSession.playbackState = p.paused ? 'paused' : 'playing';
+  } catch(e){}
+}
+
+(function initMediaSession(){
+  if(!('mediaSession' in navigator)) return;
+  const set = (a, fn) => { try { navigator.mediaSession.setActionHandler(a, fn); } catch(e){} };
+  set('play',  () => { p.play().catch(()=>{}); navigator.mediaSession.playbackState = 'playing'; });
+  set('pause', () => { p.pause(); navigator.mediaSession.playbackState = 'paused'; });
+  set('nexttrack',     () => { if(typeof go === 'function') go((cur + 1) % STATIONS.length); });
+  set('previoustrack', () => { if(typeof go === 'function') go((cur - 1 + STATIONS.length) % STATIONS.length); });
+  // A live broadcast has no meaningful scrub bar — refuse rather than let the
+  // OS seek us off the shared clock.
+  set('seekto', null); set('seekforward', null); set('seekbackward', null);
+})();
+
+p.addEventListener('play',  () => { if('mediaSession' in navigator){ try { navigator.mediaSession.playbackState = 'playing'; } catch(e){} } });
+p.addEventListener('pause', () => { if('mediaSession' in navigator){ try { navigator.mediaSession.playbackState = 'paused'; } catch(e){} } });
+
 function onTrackChange() {
   updateFavoriteButton();
   addToHistory();
+  updateMediaSession();
 }
 
 // Initialize all Phase 1 systems
@@ -7172,8 +7548,8 @@ const ARTIST_INDEX_CACHE_KEY = 'radioArtistIndex_v' + TRACK_INDEX_VERSION;
 
 function saveIndexToCache() {
   try {
-    localStorage.setItem(TRACK_INDEX_CACHE_KEY, JSON.stringify(trackIndex));
-    localStorage.setItem(ARTIST_INDEX_CACHE_KEY, JSON.stringify(artistIndex));
+    Store.setItem(TRACK_INDEX_CACHE_KEY, JSON.stringify(trackIndex));
+    Store.setItem(ARTIST_INDEX_CACHE_KEY, JSON.stringify(artistIndex));
     console.log('✓ Search index saved to cache');
   } catch(e) {
     console.warn('Failed to cache search index:', e);
@@ -7182,8 +7558,8 @@ function saveIndexToCache() {
 
 function loadIndexFromCache() {
   try {
-    const cachedTracks = localStorage.getItem(TRACK_INDEX_CACHE_KEY);
-    const cachedArtists = localStorage.getItem(ARTIST_INDEX_CACHE_KEY);
+    const cachedTracks = Store.getItem(TRACK_INDEX_CACHE_KEY);
+    const cachedArtists = Store.getItem(ARTIST_INDEX_CACHE_KEY);
     
     if (cachedTracks && cachedArtists) {
       trackIndex = JSON.parse(cachedTracks);
@@ -7331,8 +7707,8 @@ async function rebuildSearchIndex() {
   
   // Clear cache
   try {
-    localStorage.removeItem(TRACK_INDEX_CACHE_KEY);
-    localStorage.removeItem(ARTIST_INDEX_CACHE_KEY);
+    Store.removeItem(TRACK_INDEX_CACHE_KEY);
+    Store.removeItem(ARTIST_INDEX_CACHE_KEY);
     console.log('Cache cleared');
   } catch(e) {
     console.warn('Failed to clear cache:', e);
@@ -7427,7 +7803,7 @@ let listeningStats = {
 };
 
 function loadStats() {
-  const saved = localStorage.getItem('radioStats');
+  const saved = Store.getItem('radioStats');
   if (saved) {
     try {
       listeningStats = JSON.parse(saved);
@@ -7438,7 +7814,7 @@ function loadStats() {
 }
 
 function saveStats() {
-  localStorage.setItem('radioStats', JSON.stringify(listeningStats));
+  Store.setItem('radioStats', JSON.stringify(listeningStats));
 }
 
 function recordTrackPlay(trackInfo) {
